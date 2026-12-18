@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """
 百度网盘 bypy 命令行工具包装器
 解决非交互模式下 token 读取问题
@@ -13,7 +12,13 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from common.bdpan_runtime import configure_runtime, describe_token_search_order, prepare_bypy_config_dir
+from common.bdpan_runtime import (
+    bypy_files,
+    configure_runtime,
+    prepare_bypy_config_dir,
+    quiet_bypy,
+    safe_error,
+)
 
 configure_runtime()
 
@@ -28,29 +33,39 @@ def load_bypy():
     return ByPy
 
 
+def new_copy_uploader(base):
+    """Keep ByPy's app-relative paths but force newcopy at the final merge.
+
+    In 1.8.9, _upload_file_slices passes overwrite even when upload was
+    given newcopy. Do not change the library or other callers globally.
+    """
+    if not callable(getattr(base, "_combine_file", None)):
+        raise RuntimeError("ByPy 分片接口不可用")
+
+    class CopyUploader(base):
+        def _combine_file(self, remotepath, ondup="newcopy"):
+            return super()._combine_file(remotepath, ondup="newcopy")
+
+    return CopyUploader
+
+
 def prepare_bypy_token():
     try:
         config_dir = prepare_bypy_config_dir(__file__)
-    except FileNotFoundError as exc:
-        print(f"❌ {exc}")
-        print("已检查：")
-        for candidate in describe_token_search_order(__file__):
-            print(f"  - {candidate}")
-        sys.exit(1)
-    except OSError as exc:
-        print(f"❌ 无法为 bypy 准备 token：{exc}")
-        print("请确认当前工作目录或 BYPY_CONFIG_DIR 指向的位置可写")
-        sys.exit(1)
+    except (OSError, RuntimeError) as exc:
+        print(f"❌ 无法准备授权 ({safe_error(exc)})。请检查 BYPY_TOKEN_FILE 和用户配置目录")
+        raise SystemExit(1) from None
+
     return config_dir
 
 def main():
-    if len(sys.argv) < 2:
+    if len(sys.argv) < 2 or sys.argv[1] in ("--help", "-h", "help"):
         print("用法：python bypy_cmd.py <command> [args...]")
         print("示例:")
         print("  python bypy_cmd.py info          - 查看网盘信息")
         print("  python bypy_cmd.py list /        - 列出根目录")
         print("  python bypy_cmd.py list -R /apps - 递归列出目录")
-        sys.exit(1)
+        return
     
     command = sys.argv[1]
     args = sys.argv[2:]
@@ -58,25 +73,31 @@ def main():
     try:
         config_dir = prepare_bypy_token()
         ByPy = load_bypy()
-        bp = ByPy(configdir=str(config_dir))
+        if command == 'upload':
+            bp = quiet_bypy(new_copy_uploader(ByPy), configdir=str(config_dir),
+                            processes=1, verify=True)
+        else:
+            bp = quiet_bypy(ByPy, configdir=str(config_dir))
         
         if command == 'info':
-            result = bp.info()
+            result = quiet_bypy(bp.info)
             if result == 0:
                 print("✅ 网盘信息获取成功")
+                quota = bp.jsonq[-1] if bp.jsonq else {}
+                for key in ("quota", "used"):
+                    if type(quota.get(key)) is int:
+                        print(f"{key}: {quota[key]}")
             else:
-                print(f"❌ 获取失败：{result}")
+                print("❌ 获取失败")
+                raise SystemExit(1)
         
         elif command == 'list':
-            path = args[0] if args else '/'
+            path = next((arg for arg in args if arg not in ('-r', '-R')), '/')
             recursive = '-R' in args or '-r' in args
             if recursive:
                 # 递归列出
                 def list_tree(path='/', indent=0):
-                    result = bp.list(path)
-                    if result != 0:
-                        return
-                    files = result.get('list', [])
+                    files = bypy_files(bp, path)
                     for f in files:
                         prefix = '  ' * indent
                         icon = '📁' if f.get('isdir') else '📄'
@@ -87,11 +108,7 @@ def main():
                             list_tree(f"{path}/{f['name']}".replace('//', '/'), indent + 1)
                 list_tree(path)
             else:
-                result = bp.list(path)
-                if result != 0:
-                    print(f"❌ 列出失败：{result}")
-                    return
-                files = result.get('list', [])
+                files = bypy_files(bp, path)
                 for f in files:
                     icon = '📁' if f.get('isdir') else '📄'
                     size = f.get('size', 0)
@@ -104,11 +121,14 @@ def main():
                 sys.exit(1)
             local_file = args[0]
             remote_path = args[1]
-            result = bp.upload(local_file, remote_path)
+            if not remote_path.strip() or not local_file.strip():
+                raise ValueError("需要明确指定本地和网盘路径")
+            result = quiet_bypy(bp.upload, local_file, remote_path, ondup="newcopy")
             if result == 0:
-                print(f"✅ 上传成功：{local_file} → {remote_path}")
+                print("ByPy 返回成功。已请求同名另存，请核对实际落点和内容。")
             else:
-                print(f"❌ 上传失败：{result}")
+                print("❌ 上传失败")
+                raise SystemExit(1)
         
         elif command == 'download':
             if len(args) < 2:
@@ -116,32 +136,35 @@ def main():
                 sys.exit(1)
             remote_path = args[0]
             local_file = args[1]
-            result = bp.download(remote_path, local_file)
+            if not local_file.strip() or os.path.lexists(local_file):
+                print("❌ 请指定尚不存在的本地下载目标")
+                raise SystemExit(1)
+            result = quiet_bypy(bp.download, remote_path, local_file)
             if result == 0:
                 print(f"✅ 下载成功：{remote_path} → {local_file}")
             else:
-                print(f"❌ 下载失败：{result}")
+                print("❌ 下载失败")
+                raise SystemExit(1)
         
         elif command == 'search':
             if not args:
                 print("用法：search <关键词>")
                 sys.exit(1)
             keyword = args[0]
-            result = bp.search(keyword)
+            result = quiet_bypy(bp.search, keyword)
             if result != 0:
-                print(f"❌ 搜索失败：{result}")
-                return
-            # 处理搜索结果...
-            print(f"搜索 '{keyword}' 的结果：{result}")
-        
+                print("❌ 搜索失败")
+                raise SystemExit(1)
+            matches = bp.jsonq[-1].get("list", []) if bp.jsonq else []
+            for item in matches:
+                print(item.get("path", ""))
+
         else:
             print(f"❌ 未知命令：{command}")
             sys.exit(1)
     
-    except Exception as e:
-        print(f"❌ 错误：{e}")
-        import traceback
-        traceback.print_exc()
+    except (RuntimeError, OSError, ValueError, AttributeError) as e:
+        print(f"❌ 错误：{safe_error(e)}")
         sys.exit(1)
 
 if __name__ == '__main__':

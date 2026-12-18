@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """百度网盘技能项目的跨平台运行时工具。"""
 
 from __future__ import annotations
@@ -7,12 +6,11 @@ from __future__ import annotations
 import json
 import os
 import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-
 
 TOKEN_ENV_VAR = "BYPY_TOKEN_FILE"
 TOKEN_FILENAME = "bypy.token.json"
@@ -69,7 +67,7 @@ def configure_requests_session(session) -> None:
     session.trust_env = should_use_proxy_env()
 
 
-def request_timeout(read_timeout: int | float = DEFAULT_READ_TIMEOUT) -> tuple[int, int | float]:
+def request_timeout(read_timeout: float = DEFAULT_READ_TIMEOUT) -> tuple[int, int | float]:
     """统一 requests timeout，避免连接不可达时长时间挂起。"""
     return (DEFAULT_CONNECT_TIMEOUT, read_timeout)
 
@@ -93,40 +91,16 @@ def default_bypy_native_token_path() -> Path:
 
 
 def token_candidates(script_file: str) -> list[Path]:
-    repo_root = get_repo_root(script_file)
-    cwd_token = Path.cwd() / TOKEN_FILENAME
-    cwd_native_token = Path.cwd() / BYPY_NATIVE_TOKEN_FILENAME
-    repo_token = repo_root / TOKEN_FILENAME
-    repo_native_token = repo_root / BYPY_NATIVE_TOKEN_FILENAME
-
-    candidates: list[Path] = []
+    """Explicit configuration is authoritative. Never discover credentials in a checkout."""
     env_token = os.environ.get(TOKEN_ENV_VAR)
     if env_token:
-        candidates.append(Path(os.path.expanduser(env_token)))
-
-    candidates.append(default_bypy_token_path())
-    candidates.append(default_bypy_native_token_path())
-    candidates.append(cwd_token)
-    candidates.append(cwd_native_token)
-    if repo_token != cwd_token:
-        candidates.append(repo_token)
-    if repo_native_token != cwd_native_token:
-        candidates.append(repo_native_token)
-
-    deduped: list[Path] = []
-    seen: set[str] = set()
-    for candidate in candidates:
-        normalized = str(candidate.expanduser().resolve(strict=False))
-        if normalized in seen:
-            continue
-        seen.add(normalized)
-        deduped.append(candidate.expanduser())
-    return deduped
+        return [Path(env_token).expanduser()]
+    return [default_bypy_token_path(), default_bypy_native_token_path()]
 
 
 def resolve_token_file(script_file: str) -> Path | None:
     for candidate in token_candidates(script_file):
-        if candidate.exists():
+        if candidate.is_file():
             return candidate
     return None
 
@@ -139,68 +113,108 @@ def load_token_data(script_file: str) -> tuple[Path, dict]:
     token_path = resolve_token_file(script_file)
     if token_path is None:
         raise FileNotFoundError("未找到可用的 token 文件")
-    with open(token_path, "r", encoding="utf-8-sig") as handle:
-        data = json.load(handle)
+    try:
+        with token_path.open("r", encoding="utf-8-sig") as handle:
+            data = json.load(handle)
+    except (ValueError, OSError):
+        raise KeyError("token 文件无效或无法读取") from None
+    if not isinstance(data, dict):
+        raise KeyError("token 文件内容无效")
     return token_path, data
 
 
 def load_access_token(script_file: str) -> str:
     _, data = load_token_data(script_file)
     token = data.get("access_token")
-    if not token:
+    if not isinstance(token, str) or not token.strip():
         raise KeyError("token 文件缺少 access_token 字段")
     return token
 
 
+def write_private_file(path: Path, content: bytes) -> None:
+    """Create privately and replace atomically, preserving the previous file on failure."""
+    pending = None
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".bypy-", delete=False) as handle:
+            pending = Path(handle.name)
+            handle.write(content)
+        os.replace(pending, path)
+        pending = None
+    except OSError:
+        raise RuntimeError("无法安全保存 token 文件") from None
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
+
+
 def ensure_bypy_token_file(script_file: str) -> Path:
-    """确保 bypy 能从默认位置读到 token。
-
-    优先级保持不变：
-    1. 环境变量指定的 token
-    2. ~/.bypy/bypy.token.json
-    3. 当前工作目录 ./bypy.token.json
-    4. 项目根目录 bypy.token.json
-
-    如果命中了 3/4 且默认位置不存在，就复制到默认位置供 bypy 使用。
-    """
+    """Prepare the native bypy file only when its default location is empty."""
     resolved = resolve_token_file(script_file)
     if resolved is None:
         raise FileNotFoundError("未找到可用的 token 文件")
-
-    native_default_path = default_bypy_native_token_path()
-    if native_default_path.exists():
-        return native_default_path
-    if resolved == native_default_path:
-        return resolved
-
-    native_default_path.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(resolved, native_default_path)
-    return native_default_path
+    native = default_bypy_native_token_path()
+    if not native.exists():
+        write_private_file(native, resolved.read_bytes())
+    return native
 
 
 def prepare_bypy_config_dir(script_file: str) -> Path:
-    """准备 bypy 可用的配置目录，并返回 configdir。"""
-    env_config_dir = os.environ.get(BYPY_CONFIG_DIR_ENV)
-    if env_config_dir:
-        config_dir = Path(os.path.expanduser(env_config_dir))
-    else:
-        config_dir = Path.cwd() / BYPY_RUNTIME_DIRNAME
-
-    try:
-        config_dir.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        fallback = Path(tempfile.gettempdir()) / BYPY_RUNTIME_DIRNAME
-        fallback.mkdir(parents=True, exist_ok=True)
-        config_dir = fallback
-
+    """Never fall back to the working directory or a shared temporary directory."""
+    env_dir = os.environ.get(BYPY_CONFIG_DIR_ENV)
+    config_dir = Path(env_dir).expanduser() if env_dir else Path.home() / BYPY_RUNTIME_DIRNAME
+    if not env_dir and config_dir.resolve() != Path.home().resolve() / BYPY_RUNTIME_DIRNAME:
+        raise RuntimeError("默认 bypy 配置目录存在重定向，请显式设置 BYPY_CONFIG_DIR")
     resolved = resolve_token_file(script_file)
     if resolved is None:
         raise FileNotFoundError("未找到可用的 token 文件")
-
-    native_token_path = config_dir / BYPY_NATIVE_TOKEN_FILENAME
-    if native_token_path.resolve(strict=False) != resolved.resolve(strict=False):
-        shutil.copyfile(resolved, native_token_path)
+    native = config_dir / BYPY_NATIVE_TOKEN_FILENAME
+    if native.resolve() != resolved.resolve():
+        write_private_file(native, resolved.read_bytes())
     return config_dir
+
+
+class PublicError(RuntimeError):
+    """Contains only fixed messages and numeric server status codes."""
+
+
+def api_error(operation: str, result: dict) -> PublicError:
+    code = result.get("errno", result.get("error_code"))
+    detail = f" (errno={code})" if type(code) is int else ""
+    return PublicError(f"{operation} 失败{detail}")
+
+
+def safe_error(error: Exception) -> str:
+    """Never print raw exception strings, URLs, payloads or authorization headers."""
+    if isinstance(error, PublicError):
+        return str(error)
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    if type(status) is int:
+        return f"HTTP {status}"
+    return type(error).__name__
+
+
+def quiet_bypy(operation, *args, **kwargs):
+    """Keep third-party diagnostics out of CLI logs, even when a request fails."""
+    with open(os.devnull, "w", encoding="utf-8") as sink, redirect_stdout(sink), redirect_stderr(sink):
+        try:
+            return operation(*args, **kwargs)
+        except (Exception, SystemExit) as exc:  # noqa: BLE001 - isolate third-party diagnostics
+            raise PublicError(f"bypy 调用失败 ({safe_error(exc)})") from None
+
+
+def bypy_files(client, path: str) -> list[dict]:
+    """ByPy.list returns a status code. Read only the requested formatted fields."""
+    code = quiet_bypy(client.list, path, fmt="$t\t$s\t$f")
+    if code != 0:
+        raise PublicError("bypy 列出目录失败")
+    files = []
+    for record in client.file_list:
+        kind, size, name = record.split("\t", 2)
+        if kind not in {"D", "F"} or not name or name in {".", ".."} or "/" in name:
+            raise PublicError("bypy 列表记录无效")
+        files.append({"name": name, "size": int(size), "isdir": kind == "D"})
+    return files
 
 
 def python_command() -> str:

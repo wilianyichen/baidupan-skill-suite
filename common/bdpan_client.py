@@ -1,19 +1,28 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """百度网盘统一客户端：读写都走同一套 XPAN/PCS 接口。"""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
+import tempfile
 from datetime import datetime
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
 import requests
 
-from .bdpan_runtime import configure_requests_session, configure_runtime, load_access_token, request_timeout
-
+from .bdpan_runtime import (
+    PublicError,
+    api_error,
+    configure_requests_session,
+    configure_runtime,
+    load_access_token,
+    request_timeout,
+    safe_error,
+)
 
 HEADERS = {"User-Agent": "netdisk;P2SP;3.0.20.80"}
 DOWNLOAD_HEADERS = {
@@ -59,6 +68,17 @@ def format_time(timestamp: int) -> str:
     return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M")
 
 
+def _protect_requests(operation):
+    """A requests exception can include the full URL with the OAuth token."""
+    @wraps(operation)
+    def protected(*args, **kwargs):
+        try:
+            return operation(*args, **kwargs)
+        except requests.RequestException as error:
+            raise PublicError(f"请求失败 ({safe_error(error)})") from None
+    return protected
+
+
 class BaiduNetdiskClient:
     def __init__(self, script_file: str):
         configure_runtime()
@@ -70,6 +90,7 @@ class BaiduNetdiskClient:
     def close(self) -> None:
         self.session.close()
 
+    @_protect_requests
     def request_json(self, url: str, *, params: dict[str, Any] | None = None, data: dict[str, Any] | None = None, method: str = "GET", headers: dict[str, str] | None = None, timeout: int = 30, _retry_refreshed: bool = True) -> dict[str, Any]:
         request_headers = headers or HEADERS
         request_params = dict(params or {})
@@ -81,49 +102,66 @@ class BaiduNetdiskClient:
 
         # ── Token 过期自动刷新并重试一次 ──
         if _retry_refreshed and response.status_code in (400, 401):
-            try:
-                from .bdpan_refresh import refresh_and_save
-                new_data = refresh_and_save(self.script_file)
-                self.token = new_data["access_token"]
-                return self.request_json(url, params=params, data=data,
-                                         method=method, headers=headers,
-                                         timeout=timeout, _retry_refreshed=False)
-            except Exception:
-                pass  # 刷新失败则让原始错误透出
+            from .bdpan_refresh import refresh_and_save
+
+            response.close()
+            self.token = refresh_and_save(self.script_file)["access_token"]
+            return self.request_json(url, params=params, data=data,
+                                     method=method, headers=headers,
+                                     timeout=timeout, _retry_refreshed=False)
 
         response.raise_for_status()
-        return response.json()
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise PublicError("网盘响应格式无效")
+        return payload
 
     def list_dir(self, remote_path: str) -> list[dict[str, Any]]:
         remote_path = normalize_remote_path(remote_path)
         start = 0
         limit = 1000
         items: list[dict[str, Any]] = []
-        while True:
+        seen = set()
+        for _ in range(500):
             payload = self.request_json(
                 XPN_FILE_URL,
                 params={"method": "list", "dir": remote_path, "web": "1", "start": start, "limit": limit},
             )
-            errno = payload.get("errno", 0)
+            errno = payload.get("errno")
             if errno != 0:
-                raise RuntimeError(f"list 失败: {payload}")
-            batch = payload.get("list", [])
+                raise api_error("list", payload)
+            batch = payload.get("list")
+            if not isinstance(batch, list) or len(batch) > limit:
+                raise PublicError("目录列表响应不完整")
+            for row in batch:
+                path = row.get("path") if isinstance(row, dict) else None
+                if (not isinstance(path, str) or not path.rpartition("/")[2]
+                        or path.rpartition("/")[0] != remote_path.rstrip("/") or path in seen):
+                    raise PublicError("目录列表重复或层级不符")
+                seen.add(path)
             items.extend(batch)
-            if len(batch) < limit:
-                break
+            more = payload.get("has_more", payload.get("hasmore"))
+            if more is None:
+                more = len(batch) == limit
+            elif more not in (0, 1, "0", "1"):
+                raise PublicError("目录分页标记无效")
+            if not int(more):
+                return items
+            if not batch:
+                raise PublicError("目录分页没有进展")
             start += len(batch)
-        return items
+        raise PublicError("目录分页超出限制")
 
     def get_quota(self) -> dict[str, Any]:
         payload = self.request_json(QUOTA_URL, params={}, method="GET", headers=HEADERS, timeout=30)
         if payload.get("errno", 0) not in {0, None}:
-            raise RuntimeError(f"quota 失败: {payload}")
+            raise api_error("quota", payload)
         return payload
 
     def get_user_info(self) -> dict[str, Any]:
         payload = self.request_json(XPAN_NAS_URL, params={"method": "uinfo"}, method="GET", headers=HEADERS, timeout=30)
         if payload.get("errno", 0) not in {0, None}:
-            raise RuntimeError(f"uinfo 失败: {payload}")
+            raise api_error("uinfo", payload)
         return payload
 
     def iter_listall(
@@ -157,11 +195,10 @@ class BaiduNetdiskClient:
             payload = self.request_json(XPAN_MULTIMEDIA_URL, params=params, method="GET", headers=HEADERS, timeout=60)
             errno = payload.get("errno", 0)
             if errno != 0:
-                raise RuntimeError(f"listall 失败: {payload}")
+                raise api_error("listall", payload)
             if page_counter is not None:
                 page_counter["pages"] = int(page_counter.get("pages", 0)) + 1
-            for entry in payload.get("list", []):
-                yield entry
+            yield from payload.get("list", [])
             if not payload.get("has_more"):
                 break
             next_cursor = payload.get("cursor")
@@ -185,7 +222,7 @@ class BaiduNetdiskClient:
             timeout=30,
         )
         if payload.get("errno", 0) != 0:
-            raise RuntimeError(f"search 失败: {payload}")
+            raise api_error("search", payload)
         return payload
 
     def filemetas(self, fsids: list[int], *, dlink: bool = False, thumb: bool = False, extra: bool = True) -> list[dict[str, Any]]:
@@ -206,12 +243,13 @@ class BaiduNetdiskClient:
                 timeout=30,
             )
             if payload.get("errno", 0) != 0:
-                raise RuntimeError(f"filemetas 失败: {payload}")
+                raise api_error("filemetas", payload)
             results.extend(payload.get("list", []))
         return results
 
     def summarize_path(self, remote_path: str, *, use_checkpoint: bool = False, resume: bool = False) -> dict[str, Any]:
         import time
+
         from .bdpan_scan_state import ScanCheckpoint
 
         remote_path = normalize_remote_path(remote_path)
@@ -307,7 +345,7 @@ class BaiduNetdiskClient:
         )
         errno = payload.get("errno", 0)
         if errno != 0:
-            raise RuntimeError(f"mkdir 失败: {payload}")
+            raise api_error("mkdir", payload)
         return True
 
     def move(self, source: str, target: str) -> dict[str, Any]:
@@ -323,7 +361,7 @@ class BaiduNetdiskClient:
             method="POST",
         )
         if payload.get("errno", 0) != 0:
-            raise RuntimeError(f"move 失败: {payload}")
+            raise api_error("move", payload)
         return payload
 
     def copy(self, source: str, target: str) -> dict[str, Any]:
@@ -339,7 +377,7 @@ class BaiduNetdiskClient:
             method="POST",
         )
         if payload.get("errno", 0) != 0:
-            raise RuntimeError(f"copy 失败: {payload}")
+            raise api_error("copy", payload)
         return payload
 
     def delete(self, paths: list[str]) -> dict[str, Any]:
@@ -350,17 +388,35 @@ class BaiduNetdiskClient:
             method="POST",
         )
         if payload.get("errno", 0) != 0:
-            raise RuntimeError(f"delete 失败: {payload}")
+            raise api_error("delete", payload)
         return payload
 
+    @_protect_requests
     def upload_file(self, local_path: Path, remote_path: str, chunk_size: int = 4 * 1024 * 1024) -> dict[str, Any]:
         if not local_path.is_file():
             raise ValueError(f"只能上传文件: {local_path}")
+        if chunk_size <= 0:
+            raise ValueError("chunk_size 必须大于零")
+        if not remote_path or not remote_path.strip():
+            raise PublicError("必须明确指定网盘目标路径")
         remote_path = normalize_remote_path(remote_path)
-        remote_parent = normalize_remote_path(str(Path(remote_path).parent))
-        if remote_parent not in {"", "/"}:
+        remote_parent, _, name = remote_path.rpartition("/")
+        if not name or any(part in (".", "..") for part in remote_path.split("/")):
+            raise PublicError("网盘目标路径无效")
+        if remote_parent:
             self.ensure_dir(remote_parent)
-        file_size = local_path.stat().st_size
+        for item in self.list_dir(remote_parent or "/"):
+            if item.get("path") == remote_path or item.get("server_filename") == name:
+                raise PublicError("网盘目标已存在，拒绝覆盖")
+        original = local_path.stat()
+        file_size = original.st_size
+        local_mtime = str(original.st_mtime_ns // 1_000_000_000)
+
+        def check_source() -> None:
+            current = local_path.stat()
+            if (current.st_size, current.st_mtime_ns) != (file_size, original.st_mtime_ns):
+                raise PublicError("上传期间本地文件有修改，请重新上传")
+
         block_md5s = []
         with local_path.open("rb") as f:
             while True:
@@ -369,14 +425,16 @@ class BaiduNetdiskClient:
                     break
                 block_md5s.append(hashlib.md5(chunk).hexdigest())
 
+        check_source()
         precreate = self.request_json(
             XPN_FILE_URL,
             params={"method": "precreate", "clienttype": "0"},
             data={
                 "path": remote_path,
                 "size": str(file_size),
+                "local_mtime": local_mtime,
                 "isdir": "0",
-                "rtype": "3",
+                "rtype": "0",
                 "block_list": json.dumps(block_md5s, ensure_ascii=False),
                 "autoinit": "1",
             },
@@ -385,21 +443,33 @@ class BaiduNetdiskClient:
             timeout=30,
         )
         if precreate.get("errno", 0) != 0:
-            raise RuntimeError(f"precreate 失败: {precreate}")
-        if precreate.get("return_type", 0) == 0:
+            raise api_error("precreate", precreate)
+        if precreate.get("return_type") == 2:
+            # A rapid-upload acknowledgement is not a full readback.
+            entry = self.get_entry(remote_path)
+            if (not entry or entry.get("type") != "file" or entry.get("path") != remote_path
+                    or entry.get("size") != file_size or not (entry.get("raw") or entry).get("fs_id")):
+                raise PublicError("秒传结果未能核实，请先检查目标文件")
+            check_source()
             return precreate
 
         uploadid = precreate.get("uploadid")
-        if not uploadid:
-            raise RuntimeError(f"precreate 未返回 uploadid: {precreate}")
+        if not uploadid or precreate.get("return_type") != 1:
+            raise PublicError("预上传缺少有效上传会话")
+        requested = precreate.get("block_list")
+        if (not isinstance(requested, list)
+                or any(type(i) is not int or not 0 <= i < len(block_md5s) for i in requested)
+                or len(set(requested)) != len(requested)):
+            raise PublicError("预上传的分片索引无效")
 
+        # JS SDK pitfalls 4.3: the merge list covers every slice in file order.
+        # The service can request a subset of indices in a different order.
+        confirmed = block_md5s.copy()
         upload_url = PCS_SUPERFILE2_URL
         with local_path.open("rb") as f:
-            partseq = 0
-            while True:
+            for partseq in requested:
+                f.seek(partseq * chunk_size)
                 chunk = f.read(chunk_size)
-                if not chunk:
-                    break
                 upload_params = {
                     "method": "upload",
                     "type": "tmpfile",
@@ -415,56 +485,44 @@ class BaiduNetdiskClient:
                 )
                 resp.raise_for_status()
                 result = resp.json()
-                if result.get("errno", 0) != 0 and "md5" not in result:
-                    raise RuntimeError(f"分片上传失败: {result}")
-                partseq += 1
+                if not isinstance(result, dict):
+                    raise PublicError("分片响应格式无效")
+                if result.get("errno", 0) != 0 or result.get("error_code", 0) != 0:
+                    raise api_error("分片上传", result)
+                receipt = result.get("md5")
+                if not isinstance(receipt, str) or receipt.lower() != block_md5s[partseq]:
+                    raise PublicError(f"第 {partseq} 号分片 MD5 回执缺失或不符，已停止合并")
+                confirmed[partseq] = receipt.lower()
 
+        check_source()
         create = self.request_json(
             XPN_FILE_URL,
             params={"method": "create"},
             data={
                 "path": remote_path,
                 "size": str(file_size),
+                "local_mtime": local_mtime,
                 "isdir": "0",
-                "rtype": "3",
+                "rtype": "0",
                 "uploadid": uploadid,
-                "block_list": json.dumps(block_md5s, ensure_ascii=False),
+                "block_list": json.dumps(confirmed, ensure_ascii=False),
             },
             method="POST",
             headers=HEADERS,
             timeout=30,
         )
-        if create.get("errno", 0) != 0:
-            raise RuntimeError(f"create 失败: {create}")
+        if create.get("errno") != 0:
+            raise api_error("create", create)
+        if create.get("path") != remote_path or create.get("size") != file_size:
+            raise PublicError("上传回执路径或大小不符，请先核实云端状态")
         return create
 
-    def download_file(self, remote_path: str, local_path: Path, *, resume: bool = True, chunk_size: int = 8192) -> None:
-        remote_path = normalize_remote_path(remote_path)
-        entry = self.get_entry(remote_path)
-        if entry is None:
-            raise FileNotFoundError(f"远端文件不存在: {remote_path}")
-        if entry.get("type") == "dir":
-            raise IsADirectoryError(f"不能下载目录: {remote_path}")
-        local_path = local_path.expanduser().resolve()
-        local_path.parent.mkdir(parents=True, exist_ok=True)
-        file_size = int(entry.get("size", 0))
-        start_pos = 0
-        if resume and local_path.exists():
-            start_pos = local_path.stat().st_size
-            if start_pos >= file_size:
-                return
-        headers = dict(DOWNLOAD_HEADERS)
-        if start_pos > 0:
-            headers["Range"] = f"bytes={start_pos}-"
-        with self.session.get(PCS_FILE_URL, params={"method": "download", "access_token": self.token, "path": remote_path}, headers=headers, stream=True, timeout=request_timeout(60)) as resp:
-            resp.raise_for_status()
-            mode = "ab" if start_pos > 0 else "wb"
-            with local_path.open(mode) as f:
-                for chunk in resp.iter_content(chunk_size=chunk_size):
-                    if chunk:
-                        f.write(chunk)
-
-    def download_file(self, remote_path: str, local_path: Path, *, resume: bool = True, chunk_size: int = 8192) -> None:
+    @_protect_requests
+    def download_file(self, remote_path: str, local_path: Path, *, resume: bool = False, chunk_size: int = 8192) -> None:
+        """Never infer a partial file by name. Use resume-download for verified resumption."""
+        local_path = local_path.expanduser().absolute()
+        if local_path.exists() or local_path.is_symlink():
+            raise PublicError("本地目标已存在，拒绝覆盖或自动追加。断点续传请用 resume-download")
         remote_path = normalize_remote_path(remote_path)
         entry = self.get_entry(remote_path)
         if entry is None:
@@ -472,24 +530,27 @@ class BaiduNetdiskClient:
         if entry.get("type") == "dir":
             raise IsADirectoryError(f"不能下载目录: {remote_path}")
 
-        local_path = local_path.expanduser().resolve()
         local_path.parent.mkdir(parents=True, exist_ok=True)
         file_size = int(entry.get("size", 0))
-
-        start_pos = 0
-        if resume and local_path.exists():
-            start_pos = local_path.stat().st_size
-            if start_pos >= file_size:
-                return
-
-        headers = dict(DOWNLOAD_HEADERS)
-        if start_pos > 0:
-            headers["Range"] = f"bytes={start_pos}-"
-
-        with self.session.get(PCS_FILE_URL, params={"method": "download", "access_token": self.token, "path": remote_path}, headers=headers, stream=True, timeout=request_timeout(60)) as resp:
-            resp.raise_for_status()
-            mode = "ab" if start_pos > 0 else "wb"
-            with local_path.open(mode) as f:
-                for chunk in resp.iter_content(chunk_size=chunk_size):
-                    if chunk:
-                        f.write(chunk)
+        params = {"method": "download", "access_token": self.token, "path": remote_path}
+        pending = None
+        try:
+            with self.session.get(PCS_FILE_URL, params=params, headers=DOWNLOAD_HEADERS,
+                                  stream=True, timeout=request_timeout(60)) as resp:
+                resp.raise_for_status()
+                with tempfile.NamedTemporaryFile(dir=local_path.parent, delete=False) as f:
+                    pending = Path(f.name)
+                    for chunk in resp.iter_content(chunk_size=chunk_size):
+                        if chunk:
+                            f.write(chunk)
+            if pending.stat().st_size != file_size:
+                raise PublicError("下载大小不符，未写入目标文件")
+            # Do not replace a competing file created after the preflight.
+            if os.name == "nt":
+                os.rename(pending, local_path)
+                pending = None
+            else:
+                os.link(pending, local_path)
+        finally:
+            if pending is not None:
+                pending.unlink(missing_ok=True)

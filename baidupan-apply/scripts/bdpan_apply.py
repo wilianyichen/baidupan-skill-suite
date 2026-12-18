@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """百度网盘 manifest 执行器。"""
 
 from __future__ import annotations
@@ -7,7 +6,6 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from datetime import datetime
 from pathlib import Path
 
 import requests
@@ -16,10 +14,25 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from common.bdpan_inventory import BaiduPanInventoryClient, format_mtime, normalize_remote_path
-from common.bdpan_manifest import now_iso, read_json, render_manifest_summary, write_json
-from common.bdpan_runtime import configure_requests_session, configure_runtime, describe_token_search_order, load_access_token, request_timeout
-
+from common.bdpan_inventory import (
+    BaiduPanInventoryClient,
+    normalize_remote_path,
+)
+from common.bdpan_manifest import (
+    now_iso,
+    read_json,
+    render_manifest_summary,
+    write_json,
+)
+from common.bdpan_runtime import (
+    PublicError,
+    api_error,
+    configure_requests_session,
+    configure_runtime,
+    load_access_token,
+    request_timeout,
+    safe_error,
+)
 
 HEADERS = {"User-Agent": "netdisk;P2SP;3.0.20.80"}
 PCS_FILE_URL = "https://pcs.baidu.com/rest/2.0/pcs/file"
@@ -32,12 +45,9 @@ configure_runtime()
 def load_token() -> str:
     try:
         return load_access_token(__file__)
-    except (FileNotFoundError, KeyError) as exc:
-        print(f"❌ {exc}")
-        print("已检查：")
-        for candidate in describe_token_search_order(__file__):
-            print(f"  - {candidate}")
-        sys.exit(1)
+    except (FileNotFoundError, KeyError):
+        print("❌ 未找到有效授权，可通过环境变量 BYPY_TOKEN_FILE 指定 token 文件")
+        raise SystemExit(1) from None
 
 
 def parent_remote_path(remote_path: str) -> str:
@@ -59,19 +69,27 @@ class RemoteMutator:
 
     def _post_pcs(self, method: str, **params) -> dict:
         payload = {"method": method, "access_token": self.token, **params}
-        response = self.session.post(PCS_FILE_URL, params=payload, headers=HEADERS, timeout=request_timeout(30))
-        response.raise_for_status()
-        return response.json()
+        try:
+            response = self.session.post(PCS_FILE_URL, params=payload, headers=HEADERS, timeout=request_timeout(30))
+            response.raise_for_status()
+            return response.json()
+        except (requests.RequestException, ValueError) as exc:
+            raise PublicError(f"网盘操作结果未知 ({safe_error(exc)})") from None
 
-    def _post_xpan_filemanager(self, opera: str, filelist: list[dict]) -> dict:
+    def _post_xpan_filemanager(self, opera: str, filelist: list[dict], ondup: str | None = None) -> dict:
         params = {"method": "filemanager", "access_token": self.token, "opera": opera}
         data = {
             "async": "0",
             "filelist": json.dumps(filelist, ensure_ascii=False),
         }
-        response = self.session.post(XPAN_FILE_URL, params=params, data=data, headers=HEADERS, timeout=request_timeout(30))
-        response.raise_for_status()
-        return response.json()
+        if ondup is not None:
+            data["ondup"] = ondup
+        try:
+            response = self.session.post(XPAN_FILE_URL, params=params, data=data, headers=HEADERS, timeout=request_timeout(30))
+            response.raise_for_status()
+            return response.json()
+        except (requests.RequestException, ValueError) as exc:
+            raise PublicError(f"网盘操作结果未知 ({safe_error(exc)})") from None
 
     def remote_exists(self, remote_path: str) -> bool:
         return self.inventory.get_remote_entry(normalize_remote_path(remote_path)) is not None
@@ -99,7 +117,7 @@ class RemoteMutator:
         result = self._post_pcs("mkdir", path=remote_dir)
         errno = result.get("errno", 0)
         if errno not in {0, -30}:
-            raise RuntimeError(f"mkdir 失败: {remote_dir}, result={result}")
+            raise api_error("mkdir", result)
         self.mkdir_cache.add(remote_dir)
         return True, "created"
 
@@ -115,8 +133,33 @@ class RemoteMutator:
         )
         errno = result.get("errno", 0)
         if errno != 0:
-            raise RuntimeError(f"move 失败: {source} -> {target}, result={result}")
+            raise api_error("move", result)
         return result
+
+    def move_remote_no_overwrite(self, source: str, target: str) -> dict:
+        """Publish one staged file to an existing directory with global ondup=fail."""
+        source = normalize_remote_path(source)
+        target = normalize_remote_path(target)
+        parent = parent_remote_path(target)
+        result = self._post_xpan_filemanager(
+            "move", [{"path": source, "dest": parent, "newname": target.rsplit("/", 1)[-1]}],
+            ondup="fail",
+        )
+        if not isinstance(result, dict) or type(result.get("errno")) is not int:
+            raise PublicError("move outcome unknown: missing status")
+        info = result.get("info")
+        item = info[0] if isinstance(info, list) and len(info) == 1 else None
+        valid_item = isinstance(item, dict) and type(item.get("errno")) is int
+        if result["errno"] != 0:
+            failure = {"status": "conflict" if result["errno"] == -8 else "failed", "errno": result["errno"]}
+            if valid_item:
+                failure["item_errno"] = item["errno"]
+            return failure
+        if not valid_item or item.get("path") not in (source, target):
+            raise PublicError("move outcome unknown: incomplete item")
+        if item["errno"] != 0:
+            return {"status": "conflict" if item["errno"] == -8 else "failed", "errno": item["errno"]}
+        return {"status": "moved"}
 
 
 def build_log(manifest: dict, mode: str) -> dict:
@@ -186,7 +229,7 @@ def execute_manifest(manifest: dict, continue_on_error: bool = False) -> dict:
                     raise RuntimeError(f"不支持的动作: {action_name}")
             except Exception as exc:  # noqa: BLE001
                 row["status"] = "failed"
-                row["error"] = str(exc)
+                row["error"] = safe_error(exc)
                 log["results"].append(row)
                 if not continue_on_error:
                     break

@@ -44,5 +44,9 @@ python ./bypy-enhanced/scripts/bdpan_enhanced.py batch-download /网盘目录 ./
 - 多路径 `du` 可受控并行；单一路径 listall 的 cursor 分页保持顺序，不强行并行
 - 长时间 `du` 可启用 `--resume` 记录 checkpoint 到 `.bypy_runtime/listall-checkpoints/`
 - 批量操作前先确认目标路径，必要时配合 `baidupan-sync` 先生成计划
-- token 优先读取 `~/.bypy/bypy.token.json`，然后依次回退到当前工作目录和技能包根目录下的 `bypy.token.json`
+- 若设置 `BYPY_TOKEN_FILE`，只使用该授权文件。否则依次读取 `~/.bypy/bypy.token.json` 和 `~/.bypy/bypy.json`。
 - 脚本默认兼容 Windows 和 Linux，输出按 UTF-8 处理
+
+## 内容验证
+
+同名同步先用 `baidupan-sync` 做计划。仅整文件回读 SHA-256 一致可判相同。时间戳和云端 MD5 仅用于诊断。默认回读总预算 64 MiB 和 100 项，超额及读取失败均保留待核。用 `--metadata-only` 禁用回读。遇到冲突时禁止自动覆盖。

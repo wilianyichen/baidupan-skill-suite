@@ -38,17 +38,17 @@
 mkdir -p ~/upload
 ```
 
-例如上传后路径为：
+以下以本地构建的候选包为例。下载其他版本时，请在解压命令中使用实际文件名。
 
 ```bash
-~/upload/baidupan-skill-suite-v0.1.0-linux.tar.gz
+~/upload/baidupan-skill-suite-v0.2.0-rc.1-linux.tar.gz
 ```
 
 ### 2. 解压
 
 ```bash
 mkdir -p ~/tools
-tar -xzf ~/upload/baidupan-skill-suite-v0.1.0-linux.tar.gz -C ~/tools
+tar -xzf ~/upload/baidupan-skill-suite-v0.2.0-rc.1-linux.tar.gz -C ~/tools
 ```
 
 解压后目标目录应为：
@@ -63,14 +63,19 @@ tar -xzf ~/upload/baidupan-skill-suite-v0.1.0-linux.tar.gz -C ~/tools
 python3 ~/tools/baidupan-tools/scripts/bootstrap_min_venv.py
 ```
 
+需要 MCP 时，改用下面的命令创建环境，并按 [MCP 接入指南](mcp.md)配置宿主。使用持久任务前，先按[安全说明](../../SECURITY.md#linux-密钥初始化)初始化状态密钥。
+
+```bash
+cd ~/tools/baidupan-tools
+python3 scripts/bootstrap_min_venv.py --requirements requirements.mcp.txt
+```
+
 ### 4. 放置 token
 
-支持任一位置：
+也可通过 `BYPY_TOKEN_FILE` 指定项目外的私有文件。未设置时依次使用以下位置。
 
 1. `~/.bypy/bypy.token.json`
 2. `~/.bypy/bypy.json`
-3. `~/tools/baidupan-tools/bypy.token.json`
-4. `~/tools/baidupan-tools/bypy.json`
 
 建议优先用：
 
@@ -133,14 +138,10 @@ bash ~/upload/update_linux_bundle.sh ~/upload/baidupan-skill-suite-vX.Y.Z-linux.
 
 1. 备份旧目录
 2. 解压新版本
-3. 恢复运行期数据：
-   - token
-   - `.venv`
-   - `.bdpan_snapshots`
-   - `.bypy_runtime`
+3. 保留旧目录中的数据，新目录不接收原凭证、运行缓存或虚拟环境
 4. 重新跑 `bootstrap_min_venv.py`
 5. 刷新 `baidupan-suite`
-6. 做一次 `info` 烟雾测试
+6. 运行离线 `--help` 冒烟测试
 
 ---
 

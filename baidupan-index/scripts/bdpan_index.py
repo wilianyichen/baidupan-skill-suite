@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """百度网盘索引工具。"""
 
 from __future__ import annotations
@@ -22,7 +21,7 @@ from common.bdpan_inventory import (
     scan_remote_entries,
 )
 from common.bdpan_manifest import now_iso, read_json, write_json
-from common.bdpan_runtime import configure_runtime, describe_token_search_order, load_access_token
+from common.bdpan_runtime import configure_runtime, load_access_token
 
 configure_runtime()
 
@@ -30,12 +29,9 @@ configure_runtime()
 def load_token() -> str:
     try:
         return load_access_token(__file__)
-    except (FileNotFoundError, KeyError) as exc:
-        print(f"❌ {exc}")
-        print("已检查：")
-        for candidate in describe_token_search_order(__file__):
-            print(f"  - {candidate}")
-        sys.exit(1)
+    except (FileNotFoundError, KeyError):
+        print("❌ 未找到有效授权，可通过 BYPY_TOKEN_FILE 指定授权文件")
+        raise SystemExit(1) from None
 
 
 def build_index(kind: str, root: str, entries: dict[str, dict]) -> dict:

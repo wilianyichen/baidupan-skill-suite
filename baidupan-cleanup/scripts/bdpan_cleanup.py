@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """百度网盘清理分析工具。"""
 
 from __future__ import annotations
@@ -18,7 +17,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from common.bdpan_client import BaiduNetdiskClient, normalize_remote_path
 from common.bdpan_inventory import file_suffix, format_size
-from common.bdpan_runtime import configure_runtime, describe_token_search_order, load_access_token
+from common.bdpan_runtime import configure_runtime, load_access_token, safe_error
 
 configure_runtime()
 
@@ -26,12 +25,9 @@ configure_runtime()
 def load_token() -> str:
     try:
         return load_access_token(__file__)
-    except (FileNotFoundError, KeyError) as exc:
-        print(f"❌ {exc}")
-        print("已检查：")
-        for candidate in describe_token_search_order(__file__):
-            print(f"  - {candidate}")
-        raise SystemExit(1) from exc
+    except (FileNotFoundError, KeyError):
+        print("❌ 未找到有效授权，可通过 BYPY_TOKEN_FILE 指定授权文件")
+        raise SystemExit(1) from None
 
 
 class BaiduPanClient:
@@ -149,10 +145,10 @@ def main() -> int:
             render_empty_dirs(empty_dirs, args.top)
         return 0
     except requests.exceptions.RequestException as exc:
-        print(f"❌ 网络错误：{exc}")
+        print(f"❌ 网络错误：{safe_error(exc)}")
         return 1
     except RuntimeError as exc:
-        print(f"❌ {exc}")
+        print(f"❌ {safe_error(exc)}")
         return 1
     finally:
         client.close()

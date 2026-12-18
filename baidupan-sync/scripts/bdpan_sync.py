@@ -6,11 +6,15 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import hashlib
 import json
+import re
+import stat
+import unicodedata
 import os
 import sys
 from pathlib import Path
-from typing import Dict
+from pathlib import PureWindowsPath
 
 import requests
 
@@ -18,42 +22,37 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+# Shared Windows mirror may omit common. Match the enhanced CLI's runtime lookup.
+if not (REPO_ROOT / "common/bdpan_runtime.py").is_file():
+    installed = Path.home() / ".claude/skills"
+    if (installed / "common/bdpan_runtime.py").is_file():
+        sys.path.insert(0, str(installed))
+
 from common.bdpan_runtime import (
-    configure_requests_session,
     configure_runtime,
-    describe_token_search_order,
     load_access_token,
-    python_command,
-    request_timeout,
-    shell_join,
 )
 
-HEADERS = {"User-Agent": "netdisk;P2SP;3.0.20.80"}
-LIST_URL = "https://pan.baidu.com/rest/2.0/xpan/file"
-TIME_TOLERANCE = 2
+
+sys.path.insert(0, str(REPO_ROOT / "bypy-enhanced/scripts"))
+import bdpan_download as download
+from bdpan_xpan_share import Client
+
 configure_runtime()
 
 
-def normalize_remote_path(path: str) -> str:
-    if not path:
-        return "/"
-    normalized = path.replace("\\", "/")
-    if not normalized.startswith("/"):
-        normalized = "/" + normalized
-    while "//" in normalized:
-        normalized = normalized.replace("//", "/")
-    return normalized or "/"
-
-
-def load_token() -> str:
-    try:
-        return load_access_token(__file__)
-    except (FileNotFoundError, KeyError) as exc:
-        print(f"❌ {exc}")
-        print("已检查：")
-        for candidate in describe_token_search_order(__file__):
-            print(f"  - {candidate}")
-        sys.exit(1)
+def shell_join(args: list[str]) -> str:
+    """Render suggestions only. Quote native arguments for PowerShell on Windows."""
+    if os.name != "nt":
+        import shlex
+        return shlex.join(args)
+    if any(any(c in value for c in "\r\n\x00") for value in args):
+        raise ValueError("不能输出含控制字符的命令")
+    def quote(value: str) -> str:
+        # PowerShell recognizes typographic single quotes as delimiters, too.
+        escaped = "".join(c*2 if c in "'\u2018\u2019\u201a\u201b" else c for c in value)
+        return "'" + escaped + "'"
+    return "& " + " ".join(quote(value) for value in args)
 
 
 def format_size(size: int) -> str:
@@ -71,217 +70,202 @@ def should_include(rel_path: str, includes: list[str], excludes: list[str]) -> b
     return include_match and not exclude_match
 
 
-class BaiduPanClient:
-    def __init__(self, token: str):
-        self.token = token
+def check_name(value: str) -> str:
+    if (not isinstance(value, str) or value in ("", ".", "..")
+            or re.search(r'[\\/:*?"<>|\x00-\x1f\x7f]', value)
+            or value.endswith((" ", ".")) or PureWindowsPath(value).is_reserved()):
+        raise ValueError("unsafe filename")
+    return value
 
-    def list_dir(self, remote_path: str) -> list[dict]:
-        remote_path = normalize_remote_path(remote_path)
-        session = requests.Session()
-        configure_requests_session(session)
-        start = 0
-        limit = 1000
-        items: list[dict] = []
 
+def remote_root(value):
+    path = value.replace("\\", "/").strip("/")
+    if not path:
+        if value != "/":
+            raise ValueError("invalid root")
+        return "/"
+    return "/" + "/".join(check_name(p) for p in path.split("/"))
+
+
+def snapshot(path):
+    s = path.lstat()
+    if stat.S_ISLNK(s.st_mode) or getattr(s, "st_file_attributes", 0) & 0x441400:
+        raise ValueError("link or offline file")
+    if not (stat.S_ISDIR(s.st_mode) or stat.S_ISREG(s.st_mode)):
+        raise ValueError("special file")
+    return s.st_mode, s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_dev, s.st_ino
+
+
+class ScanBudgetExceeded(RuntimeError):
+    pass
+
+
+def scan_local(root, allow_missing, *, max_entries=None):
+    for p in (*reversed(root.parents), root):
         try:
-            while True:
-                params = {
-                    "method": "list",
-                    "access_token": self.token,
-                    "dir": remote_path,
-                    "web": "1",
-                    "start": start,
-                    "limit": limit,
-                }
-                response = session.get(LIST_URL, params=params, headers=HEADERS, timeout=request_timeout(30))
-                response.raise_for_status()
-                payload = response.json()
-                errno = payload.get("errno", 0)
-                if errno != 0:
-                    raise RuntimeError(f"API 错误: {payload}")
-                batch = payload.get("list", [])
-                items.extend(batch)
-                if len(batch) < limit:
-                    break
-                start += len(batch)
-        finally:
-            session.close()
-
-        return items
-
-    def walk_tree(self, remote_root: str, includes: list[str], excludes: list[str]) -> Dict[str, dict]:
-        remote_root = normalize_remote_path(remote_root)
-        collected: Dict[str, dict] = {}
-
-        def walk(current_path: str) -> None:
-            for entry in self.list_dir(current_path):
-                if entry.get("isdir", 0) == 1:
-                    walk(entry["path"])
-                    continue
-
-                rel_path = remote_relative_path(remote_root, entry["path"])
-                if not should_include(rel_path, includes, excludes):
-                    continue
-                collected[rel_path] = {
-                    "relative_path": rel_path,
-                    "absolute_path": entry["path"],
-                    "size": int(entry.get("size", 0)),
-                    "mtime": int(entry.get("server_mtime", 0)),
-                    "source": "remote",
-                }
-
-        walk(remote_root)
-        return collected
+            info = snapshot(p)
+        except FileNotFoundError:
+            if allow_missing:
+                return {}
+            raise
+        if not stat.S_ISDIR(info[0]):
+            raise NotADirectoryError
+    result = {}
+    pending = [root]
+    while pending:
+        for p in pending.pop().iterdir():
+            if max_entries is not None and len(result) >= max_entries:
+                raise ScanBudgetExceeded
+            check_name(p.name)
+            info = snapshot(p)
+            folder = stat.S_ISDIR(info[0])
+            result[p.relative_to(root).as_posix()] = dict(
+                folder=folder, size=info[1], mtime=info[2] // 10**9, stamp=info)
+            if folder:
+                pending.append(p)
+    return result
 
 
-def remote_relative_path(remote_root: str, full_path: str) -> str:
-    remote_root = normalize_remote_path(remote_root)
-    full_path = normalize_remote_path(full_path)
-    if remote_root == "/":
-        return full_path.lstrip("/")
-    prefix = remote_root.rstrip("/") + "/"
-    return full_path[len(prefix) :]
+def scan_remote(client, root, *, max_entries=None):
+    result = {}
+    pending = [root]
+    while pending:
+        parent = pending.pop()
+        options = {} if max_entries is None else {"max_entries": max_entries - len(result)}
+        for row in client.list_files(parent, **options):
+            if max_entries is not None and len(result) >= max_entries:
+                raise ScanBudgetExceeded
+            full = row["path"]
+            name = check_name(full.rsplit("/", 1)[-1])
+            rel = full[len(root.rstrip("/")) + 1:]
+            if (full != parent.rstrip("/") + "/" + name or rel in result
+                    or str(row.get("isdir")) not in ("0", "1")):
+                raise ValueError("ambiguous remote entry")
+            folder = int(row["isdir"]) == 1
+            if folder:
+                pending.append(full)
+            result[rel] = dict(
+                folder=folder, identity=None if folder else download._identity(row),
+                size=None if folder else int(row["size"]), md5=row.get("md5"),
+                mtime=row.get("server_mtime"), local_mtime=row.get("local_mtime"))
+    return result
 
 
-def scan_local_tree(local_root: Path, includes: list[str], excludes: list[str], allow_missing: bool = False) -> Dict[str, dict]:
-    if not local_root.exists():
-        if allow_missing:
-            return {}
-        raise FileNotFoundError(f"本地目录不存在: {local_root}")
-    if not local_root.is_dir():
-        raise NotADirectoryError(f"本地路径不是目录: {local_root}")
+def check_paths(local, remote):
+    # Detect aliases across both trees, including ancestors excluded by globs.
+    seen = {}
+    for entries in (local, remote):
+        for path, row in entries.items():
+            key = unicodedata.normalize("NFC", path).casefold()
+            entry = (path, row["folder"])
+            if seen.setdefault(key, entry) != entry:
+                raise ValueError("path alias or file/directory conflict")
 
-    collected: Dict[str, dict] = {}
-    for path in sorted(local_root.rglob("*")):
-        if not path.is_file():
+
+def local_digest(path, expected):
+    if snapshot(path) != expected:
+        raise ValueError("local file changed")
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        if not os.path.samestat(os.fstat(f.fileno()), path.lstat()):
+            raise ValueError("local file replaced")
+        for block in iter(lambda: f.read(256 * 1024), b""):
+            digest.update(block)
+    if snapshot(path) != expected:
+        raise ValueError("local file changed")
+    return digest.hexdigest()
+
+
+def remote_digest(identity, token):
+    with requests.Session() as session, open(os.devnull, "wb") as sink:
+        session.trust_env = False
+        link = download._meta(session, identity, token)
+        return download._stream(session, link, token, sink, identity[2])
+
+
+def md5_kind(value):
+    if not value:
+        return "missing"
+    if isinstance(value, str) and re.fullmatch("[0-9a-fA-F]{32}", value):
+        return "hex_unverified"
+    return "nonstandard"
+
+
+def build_plan(args, root, cloud, local, remote, token):
+    check_paths(local, remote)
+    up = args.command.endswith("-up")
+    new, changed, legacy, extra = (
+        ("upload_new", "upload_changed", "conflict_remote_newer", "delete_remote")
+        if up else ("download_new", "download_changed", "conflict_local_newer", "delete_local"))
+    actions = {k: [] for k in (new, changed, "skip", legacy, "conflict_content", "unverified", extra)}
+    stats = dict(attempted_files=0, reserved_bytes=0, verified_files=0, verified_bytes=0,
+                 max_bytes=args.max_verify_bytes, max_files=args.max_verify_files,
+                 metadata_only=args.metadata_only)
+    failed = False
+    for rel in sorted(local.keys() | remote.keys()):
+        left, right = local.get(rel, {}), remote.get(rel, {})
+        if (left or right)["folder"] or not should_include(rel, args.include or [], args.exclude or []):
             continue
-        rel_path = path.relative_to(local_root).as_posix()
-        if not should_include(rel_path, includes, excludes):
-            continue
-        stat = path.stat()
-        collected[rel_path] = {
-            "relative_path": rel_path,
-            "absolute_path": str(path.resolve()),
-            "size": int(stat.st_size),
-            "mtime": int(stat.st_mtime),
-            "source": "local",
-        }
-    return collected
+        path = root / rel
+        item = dict(relative_path=rel, local_path=str(path),
+                    remote_path=cloud.rstrip("/") + "/" + rel,
+                    local_size=left.get("size"), remote_size=right.get("size"),
+                    local_mtime=left.get("mtime"), remote_mtime=right.get("mtime"),
+                    remote_local_mtime=right.get("local_mtime"),
+                    remote_md5_kind=md5_kind(right.get("md5")))
+        if not left or not right:
+            action = new if (bool(left) == up) else extra
+            if action == extra and not args.delete_extra:
+                continue
+            reason = "local_only" if left else "remote_only"
+        elif left["size"] != right["size"]:
+            action, reason = "conflict_content", "different_size"
+        elif args.metadata_only:
+            action, reason = "unverified", "metadata_only"
+        elif failed:
+            action, reason = "unverified", "previous_read_error"
+        elif (stats["attempted_files"] >= args.max_verify_files or
+              stats["reserved_bytes"] + left["size"] > args.max_verify_bytes):
+            action, reason = "unverified", "readback_budget"
+        else:
+            stats["attempted_files"] += 1
+            stats["reserved_bytes"] += left["size"]
+            try:
+                local_hash = local_digest(path, left["stamp"])
+                remote_hash = remote_digest(right["identity"], token)
+            except (OSError, ValueError, requests.RequestException, download.DownloadError):
+                failed = True
+                action, reason = "unverified", "read_error"
+            else:
+                stats["verified_files"] += 1
+                stats["verified_bytes"] += left["size"]
+                item.update(local_sha256=local_hash, remote_sha256=remote_hash)
+                if local_hash == remote_hash:
+                    action, reason = "skip", "same_sha256"
+                else:
+                    action, reason = "conflict_content", "different_sha256"
+        actions[action].append(dict(item, reason=reason))
+    return dict(mode="up" if up else "down", local_root=str(root),
+                remote_root=cloud, actions=actions, verification=stats)
 
 
-def classify_for_upload(local_item: dict, remote_item: dict | None) -> str:
-    if remote_item is None:
-        return "upload_new"
-    if local_item["size"] == remote_item["size"] and abs(local_item["mtime"] - remote_item["mtime"]) <= TIME_TOLERANCE:
-        return "skip"
-    if local_item["mtime"] >= remote_item["mtime"] - TIME_TOLERANCE:
-        return "upload_changed"
-    return "conflict_remote_newer"
-
-
-def classify_for_download(remote_item: dict, local_item: dict | None) -> str:
-    if local_item is None:
-        return "download_new"
-    if local_item["size"] == remote_item["size"] and abs(local_item["mtime"] - remote_item["mtime"]) <= TIME_TOLERANCE:
-        return "skip"
-    if remote_item["mtime"] >= local_item["mtime"] - TIME_TOLERANCE:
-        return "download_changed"
-    return "conflict_local_newer"
-
-
-def build_up_plan(local_root: Path, remote_root: str, local_map: Dict[str, dict], remote_map: Dict[str, dict], delete_extra: bool) -> dict:
-    actions = {
-        "upload_new": [],
-        "upload_changed": [],
-        "skip": [],
-        "conflict_remote_newer": [],
-        "delete_remote": [],
-    }
-
-    for rel_path, local_item in sorted(local_map.items()):
-        remote_item = remote_map.get(rel_path)
-        decision = classify_for_upload(local_item, remote_item)
-        actions[decision].append(
-            {
-                "relative_path": rel_path,
-                "local_path": local_item["absolute_path"],
-                "remote_path": join_remote_path(remote_root, rel_path),
-                "local_size": local_item["size"],
-                "remote_size": None if remote_item is None else remote_item["size"],
-                "local_mtime": local_item["mtime"],
-                "remote_mtime": None if remote_item is None else remote_item["mtime"],
-            }
-        )
-
-    if delete_extra:
-        for rel_path, remote_item in sorted(remote_map.items()):
-            if rel_path not in local_map:
-                actions["delete_remote"].append(
-                    {
-                        "relative_path": rel_path,
-                        "remote_path": remote_item["absolute_path"],
-                        "remote_size": remote_item["size"],
-                        "remote_mtime": remote_item["mtime"],
-                    }
-                )
-
-    return {
-        "mode": "up",
-        "local_root": str(local_root.resolve()),
-        "remote_root": normalize_remote_path(remote_root),
-        "actions": actions,
-    }
-
-
-def build_down_plan(remote_root: str, local_root: Path, remote_map: Dict[str, dict], local_map: Dict[str, dict], delete_extra: bool) -> dict:
-    actions = {
-        "download_new": [],
-        "download_changed": [],
-        "skip": [],
-        "conflict_local_newer": [],
-        "delete_local": [],
-    }
-
-    for rel_path, remote_item in sorted(remote_map.items()):
-        local_item = local_map.get(rel_path)
-        decision = classify_for_download(remote_item, local_item)
-        actions[decision].append(
-            {
-                "relative_path": rel_path,
-                "remote_path": remote_item["absolute_path"],
-                "local_path": str((local_root / rel_path).resolve()),
-                "remote_size": remote_item["size"],
-                "local_size": None if local_item is None else local_item["size"],
-                "remote_mtime": remote_item["mtime"],
-                "local_mtime": None if local_item is None else local_item["mtime"],
-            }
-        )
-
-    if delete_extra:
-        for rel_path, local_item in sorted(local_map.items()):
-            if rel_path not in remote_map:
-                actions["delete_local"].append(
-                    {
-                        "relative_path": rel_path,
-                        "local_path": local_item["absolute_path"],
-                        "local_size": local_item["size"],
-                        "local_mtime": local_item["mtime"],
-                    }
-                )
-
-    return {
-        "mode": "down",
-        "local_root": str(local_root.resolve()),
-        "remote_root": normalize_remote_path(remote_root),
-        "actions": actions,
-    }
-
-
-def join_remote_path(remote_root: str, rel_path: str) -> str:
-    remote_root = normalize_remote_path(remote_root)
-    if remote_root == "/":
-        return "/" + rel_path.lstrip("/")
-    return remote_root.rstrip("/") + "/" + rel_path.lstrip("/")
+def collect_plan(args, get_token=None):
+    if min(args.max_verify_bytes, args.max_verify_files, args.limit) < 0:
+        raise ValueError("negative budget")
+    root = Path(args.local_root).expanduser().absolute()
+    if ".." in root.parts:
+        raise ValueError("relative traversal")
+    cloud = remote_root(args.remote_root)
+    down = args.command.endswith("-down")
+    limits = {"max_entries": args.max_entries} if hasattr(args, "max_entries") else {}
+    local = scan_local(root, down, **limits)
+    token = get_token() if get_token is not None else load_access_token(__file__)
+    client = Client(token)
+    remote = scan_remote(client, cloud, **limits)
+    plan = build_plan(args, root, cloud, local, remote, token)
+    if scan_remote(client, cloud, **limits) != remote or scan_local(root, down, **limits) != local:
+        raise RuntimeError("snapshot changed")
+    return plan
 
 
 def summarize_plan(plan: dict) -> None:
@@ -302,7 +286,7 @@ def preview_actions(plan: dict, limit: int) -> None:
             size = item.get("local_size")
             if size is None:
                 size = item.get("remote_size", 0)
-            print(f"- {item['relative_path']} ({format_size(size or 0)})")
+            print(f"- {item['relative_path']} ({format_size(size or 0)}) {item['reason']}")
         if len(items) > limit:
             print(f"... 其余 {len(items) - limit} 条未显示")
 
@@ -310,9 +294,9 @@ def preview_actions(plan: dict, limit: int) -> None:
 def maybe_write_manifest(plan: dict, manifest: str | None) -> None:
     if not manifest:
         return
-    manifest_path = Path(manifest).expanduser().resolve()
+    manifest_path = Path(manifest).expanduser().absolute()
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(manifest_path, "w", encoding="utf-8") as handle:
+    with open(manifest_path, "x", encoding="utf-8") as handle:
         json.dump(plan, handle, ensure_ascii=False, indent=2)
     print(f"\n✅ 已写入 manifest：{manifest_path}")
 
@@ -323,41 +307,21 @@ def enhanced_script_path() -> str:
 
 def print_commands(plan: dict) -> None:
     script = enhanced_script_path()
-    python_exe = python_command()
+    python_exe = sys.executable
     if plan["mode"] == "up":
-        commands = plan["actions"]["upload_new"] + plan["actions"]["upload_changed"]
+        commands = plan["actions"]["upload_new"]
         if not commands:
-            print("✅ 没有需要上传的文件")
+            print("✅ 没有可直接新增的上传项")
             return
         for item in commands:
             print(shell_join([python_exe, script, "upload", item["local_path"], item["remote_path"]]))
     else:
-        commands = plan["actions"]["download_new"] + plan["actions"]["download_changed"]
+        commands = plan["actions"]["download_new"]
         if not commands:
-            print("✅ 没有需要下载的文件")
+            print("✅ 没有可直接新增的下载项")
             return
         for item in commands:
             print(shell_join([python_exe, script, "download", item["remote_path"], item["local_path"]]))
-
-
-def collect_plan(args: argparse.Namespace) -> dict:
-    token = load_token()
-    client = BaiduPanClient(token)
-    includes = args.include or []
-    excludes = args.exclude or []
-
-    if args.command in {"plan-up", "commands-up"}:
-        local_root = Path(args.local_root).expanduser().resolve()
-        remote_root = normalize_remote_path(args.remote_root)
-        local_map = scan_local_tree(local_root, includes, excludes)
-        remote_map = client.walk_tree(remote_root, includes, excludes)
-        return build_up_plan(local_root, remote_root, local_map, remote_map, args.delete_extra)
-
-    remote_root = normalize_remote_path(args.remote_root)
-    local_root = Path(args.local_root).expanduser().resolve()
-    remote_map = client.walk_tree(remote_root, includes, excludes)
-    local_map = scan_local_tree(local_root, includes, excludes, allow_missing=True)
-    return build_down_plan(remote_root, local_root, remote_map, local_map, args.delete_extra)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -365,10 +329,13 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     def add_common_flags(subparser: argparse.ArgumentParser) -> None:
+        subparser.add_argument("--metadata-only", action="store_true", help="不回读，等长同名项标为待核")
+        subparser.add_argument("--max-verify-files", type=int, default=100, help="最多回读文件数")
+        subparser.add_argument("--max-verify-bytes", type=int, default=64 * 1024**2, help="回读累计字节上限")
         subparser.add_argument("--include", action="append", help="仅包含匹配该 glob 的路径，可重复指定")
         subparser.add_argument("--exclude", action="append", help="排除匹配该 glob 的路径，可重复指定")
         subparser.add_argument("--delete-extra", action="store_true", help="额外列出另一侧独有文件的删除候选")
-        subparser.add_argument("--manifest", help="把计划写入 JSON 文件")
+        subparser.add_argument("--manifest", help="把计划写入新 JSON 文件，已有文件拒绝覆盖")
         subparser.add_argument("--limit", type=int, default=20, help="预览时每类最多显示多少条")
 
     up_plan = subparsers.add_parser("plan-up", help="规划本地 -> 网盘")
@@ -400,19 +367,20 @@ def main() -> int:
 
     try:
         plan = collect_plan(args)
+        maybe_write_manifest(plan, args.manifest)
         summarize_plan(plan)
         preview_actions(plan, args.limit)
-        maybe_write_manifest(plan, args.manifest)
 
         if args.command.startswith("commands-"):
             print("\n[建议命令]")
             print_commands(plan)
         return 0
-    except requests.exceptions.RequestException as exc:
-        print(f"❌ 网络错误：{exc}")
+    except FileExistsError:
+        print("清单路径已存在，未覆盖。", file=sys.stderr)
         return 1
-    except (RuntimeError, FileNotFoundError, NotADirectoryError) as exc:
-        print(f"❌ {exc}")
+    except Exception as exc:
+        # HTTP errors can contain signed URLs. Never print raw exception text.
+        print(f"计划已停止，请检查授权、路径和目录稳定性 ({type(exc).__name__})", file=sys.stderr)
         return 1
 
 

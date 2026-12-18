@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """百度网盘本地/远端目录清单与树结构工具。"""
 
 from __future__ import annotations
@@ -7,12 +6,16 @@ from __future__ import annotations
 import fnmatch
 from datetime import datetime
 from pathlib import Path
-from typing import Dict
 
 import requests
 
-from .bdpan_runtime import configure_requests_session, request_timeout
-
+from .bdpan_runtime import (
+    PublicError,
+    api_error,
+    configure_requests_session,
+    request_timeout,
+    safe_error,
+)
 
 HEADERS = {"User-Agent": "netdisk;P2SP;3.0.20.80"}
 LIST_URL = "https://pan.baidu.com/rest/2.0/xpan/file"
@@ -100,12 +103,14 @@ class BaiduPanInventoryClient:
                 if errno != 0:
                     if errno == -9 and missing_ok:
                         return []
-                    raise RuntimeError(f"API 错误: {payload}")
+                    raise api_error("list", payload)
                 batch = payload.get("list", [])
                 items.extend(batch)
                 if len(batch) < limit:
                     break
                 start += len(batch)
+        except (requests.RequestException, ValueError) as exc:
+            raise PublicError(f"获取目录失败 ({safe_error(exc)})") from None
         finally:
             session.close()
 
@@ -219,8 +224,8 @@ def remote_relative_path(remote_root: str, remote_path: str) -> str:
     return path.lstrip("/")
 
 
-def tree_to_entries(root: dict, include_dirs: bool = True, include_files: bool = True) -> Dict[str, dict]:
-    entries: Dict[str, dict] = {}
+def tree_to_entries(root: dict, include_dirs: bool = True, include_files: bool = True) -> dict[str, dict]:
+    entries: dict[str, dict] = {}
 
     def walk(node: dict, prefix: str = "") -> None:
         for child in node.get("children", {}).values():
@@ -257,7 +262,7 @@ def scan_local_entries(
     include_dirs: bool = True,
     include_files: bool = True,
     allow_missing: bool = False,
-) -> Dict[str, dict]:
+) -> dict[str, dict]:
     local_root = local_root.expanduser().resolve()
     if not local_root.exists():
         if allow_missing:
@@ -278,9 +283,9 @@ def scan_remote_entries(
     excludes: list[str] | None = None,
     include_dirs: bool = True,
     include_files: bool = True,
-) -> Dict[str, dict]:
+) -> dict[str, dict]:
     remote_root = normalize_remote_path(remote_root)
-    entries: Dict[str, dict] = {}
+    entries: dict[str, dict] = {}
     for item in client.iter_listall(remote_root, recursion=True):
         is_dir = int(item.get("isdir", 0)) == 1
         if is_dir and not include_dirs:

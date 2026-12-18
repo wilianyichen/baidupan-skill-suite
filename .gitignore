@@ -1,6 +1,23 @@
 # Secrets
-bypy.token.json
-bypy.json
+bypy.token.json*
+bypy.json*
+xpan-cred.json*
+*.token.json*
+*credentials*.json*
+*secrets*.json*
+.bypy/
+.env
+.env.*
+!.env.example
+*.pem
+*.p12
+*.pfx
+*.key
+*.kdbx
+*.jwk
+*.keystore
+*.token
+cookies.txt
 
 # Python
 __pycache__/
@@ -19,10 +36,39 @@ env/
 .tmp/
 .tmp_home_*/
 tmp_local_reconcile/
+*.part
+*.job
+*.catalog
+*.checkpoint
+*.checkpoint.lock
+*.worker.lock
+control.lock
+.bdpan-project-*
+.bdpan-checkpoint-*
+*.lock.json
+*.json.lock
+*.state.json
+*.session.json
+*.log
+*.jsonl
+*.bak
+*.sqlite*
+*.db
+*.db-shm
+*.db-wal
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage*
+htmlcov/
 
 # Build artifacts
 dist/
 *.tar.gz
+*.zip
+*.7z
+build/
+*.egg-info/
 
 # OS / editor
 .DS_Store

@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """
 百度网盘命令行工具 - 使用原生 API
 绕过 bypy 的交互式认证问题
 """
 
-import os
 import sys
-import requests
 from datetime import datetime
 from pathlib import Path
+
+import requests
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from common.bdpan_runtime import configure_runtime, describe_token_search_order, load_access_token
+from common.bdpan_runtime import (
+    api_error,
+    configure_runtime,
+    load_access_token,
+    safe_error,
+)
 
 configure_runtime()
 ACCESS_TOKEN = None
@@ -44,8 +48,7 @@ def format_time(timestamp):
 def api_request(method, endpoint, params=None, data=None, post=False):
     """调用百度网盘 API"""
     url = f"{API_BASE}{endpoint}"
-    if params is None:
-        params = {}
+    params = dict(params or {})
     params['access_token'] = ACCESS_TOKEN
     params['method'] = method
     
@@ -54,6 +57,7 @@ def api_request(method, endpoint, params=None, data=None, post=False):
     else:
         response = requests.get(url, params=params, timeout=60)
     
+    response.raise_for_status()
     return response.json()
 
 def cmd_info(args):
@@ -70,7 +74,7 @@ def cmd_info(args):
         if quota > 0:
             print(f"   使用率：{used/quota*100:.1f}%")
     else:
-        print(f"❌ 获取失败：{result}")
+        print(f"❌ {api_error('uinfo', result)}")
 
 def cmd_list(args):
     """列出目录"""
@@ -86,7 +90,7 @@ def cmd_list(args):
     def list_dir(path, indent=0):
         result = api_request('list', '/file', {'path': path, 'dir': path})
         if result.get('errno') != 0:
-            print(f"❌ 无法访问：{path} (错误码：{result.get('errno')})")
+            print(f"❌ {api_error('list', result)}")
             return
         
         files = result.get('list', [])
@@ -163,29 +167,23 @@ def cmd_help(args):
   python bdpan.py tree /            # 树形显示根目录
 
 Token 查找优先级：
-  1. BYPY_TOKEN_FILE
+  1. BYPY_TOKEN_FILE（若设置则仅使用该路径）
   2. ~/.bypy/bypy.token.json
-  3. ./bypy.token.json
-  4. 项目根目录下的 bypy.token.json
+  3. ~/.bypy/bypy.json
 """)
 
 def main():
     global ACCESS_TOKEN
+    if len(sys.argv) < 2 or sys.argv[1] in ("--help", "-h", "help"):
+        cmd_help([])
+        return
 
     try:
         ACCESS_TOKEN = load_access_token(__file__)
-    except (FileNotFoundError, KeyError) as exc:
-        print(f"❌ {exc}")
-        print("已检查：")
-        for candidate in describe_token_search_order(__file__):
-            print(f"  - {candidate}")
-        print("运行：bypy info 完成授权，或在当前目录放置 bypy.token.json")
-        sys.exit(1)
+    except (FileNotFoundError, KeyError):
+        print("❌ 未找到有效授权，可通过 BYPY_TOKEN_FILE 指定授权文件")
+        raise SystemExit(1) from None
 
-    if len(sys.argv) < 2:
-        cmd_help([])
-        sys.exit(1)
-    
     command = sys.argv[1]
     args = sys.argv[2:]
     
@@ -200,7 +198,11 @@ def main():
     }
     
     if command in commands:
-        commands[command](args)
+        try:
+            commands[command](args)
+        except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
+            print(f"❌ {safe_error(exc)}")
+            raise SystemExit(1) from None
     else:
         print(f"❌ 未知命令：{command}")
         print("运行 'python bdpan.py help' 查看使用说明")

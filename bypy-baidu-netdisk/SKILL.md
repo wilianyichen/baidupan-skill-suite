@@ -13,10 +13,7 @@ description: 基于 bypy 的百度网盘总控技能。处理认证、基础上�
    - 环境变量 `BYPY_TOKEN_FILE`
    - `~/.bypy/bypy.token.json`
    - `~/.bypy/bypy.json`
-   - 当前工作目录下的 `./bypy.token.json`
-   - 当前工作目录下的 `./bypy.json`
-   - 技能包根目录下的 `bypy.token.json`
-   - 技能包根目录下的 `bypy.json`
+
 2. 默认先做只读探查，再执行修改：
    - `info`
    - `list`
@@ -45,8 +42,8 @@ description: 基于 bypy 的百度网盘总控技能。处理认证、基础上�
 - 认证仍以 `bypy` 为主，因为它最适合处理首次 OAuth 授权
 - 高级只读分析优先使用本技能包中的原生 API 脚本
 - 对写操作保持保守：先看、再计划、再执行
-- 所有 Python 脚本应兼容 Windows 和 Linux，避免写死 `/home/...` 这类路径
-- 如果 `bypy` 包装脚本命中了当前目录 token，会自动写入当前工作目录下的 `.bypy_runtime/`，并通过 `ByPy(configdir=...)` 使用它
+- 所有 Python 脚本应兼容 Windows 和 Linux，避免写死 `$HOME` 下的固定用户目录 这类路径
+- ByPy 包装器默认使用用户主目录下的 `.bypy_runtime`，不要把运行目录放入仓库。
 
 ## 常用入口
 

@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """增强版百度网盘命令行工具。"""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
-import json
-import os
 import sys
 import time
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 import requests
 
@@ -20,23 +18,17 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from common.bdpan_client import (  # noqa: E402
+from common.bdpan_client import (
     BaiduNetdiskClient,
-    DOWNLOAD_HEADERS,
-    HEADERS,
-    PCS_FILE_URL,
-    XPN_FILE_URL,
     format_size,
     format_time,
     normalize_remote_path,
 )
-from common.bdpan_inventory import file_suffix  # noqa: E402
-from common.bdpan_runtime import (  # noqa: E402
-    configure_requests_session,
+from common.bdpan_inventory import file_suffix
+from common.bdpan_runtime import (
     configure_runtime,
-    describe_token_search_order,
     load_access_token,
-    request_timeout,
+    safe_error,
 )
 
 configure_runtime()
@@ -46,13 +38,9 @@ def get_token() -> str:
     """获取访问令牌。"""
     try:
         return load_access_token(__file__)
-    except (FileNotFoundError, KeyError) as exc:
-        print(f"❌ {exc}")
-        print("   已检查：")
-        for candidate in describe_token_search_order(__file__):
-            print(f"   - {candidate}")
-        print("   可通过环境变量 BYPY_TOKEN_FILE 指定 token 文件")
-        raise SystemExit(1) from exc
+    except (FileNotFoundError, KeyError):
+        print("❌ 未找到有效授权，可通过环境变量 BYPY_TOKEN_FILE 指定 token 文件")
+        raise SystemExit(1) from None
 
 
 def request_api(api_path: str, params: dict[str, Any] | None = None, method: str = "GET") -> dict[str, Any]:
@@ -62,8 +50,8 @@ def request_api(api_path: str, params: dict[str, Any] | None = None, method: str
     try:
         return client.request_json(url, params=params or {}, method=method)
     except requests.exceptions.RequestException as exc:
-        print(f"❌ 网络错误：{exc}")
-        raise SystemExit(1) from exc
+        print(f"❌ 网络错误：{safe_error(exc)}")
+        raise SystemExit(1) from None
     finally:
         client.close()
 
@@ -74,11 +62,11 @@ def list_files(path: str = "/") -> list[dict[str, Any]]:
     try:
         return client.list_dir(path)
     except requests.exceptions.RequestException as exc:
-        print(f"❌ 网络错误：{exc}")
-        raise SystemExit(1) from exc
+        print(f"❌ 网络错误：{safe_error(exc)}")
+        raise SystemExit(1) from None
     except RuntimeError as exc:
-        print(f"❌ {exc}")
-        raise SystemExit(1) from exc
+        print(f"❌ {safe_error(exc)}")
+        raise SystemExit(1) from None
     finally:
         client.close()
 
@@ -89,11 +77,11 @@ def get_quota() -> dict[str, Any]:
     try:
         return client.get_quota()
     except requests.exceptions.RequestException as exc:
-        print(f"❌ 网络错误：{exc}")
-        raise SystemExit(1) from exc
+        print(f"❌ 网络错误：{safe_error(exc)}")
+        raise SystemExit(1) from None
     except RuntimeError as exc:
-        print(f"❌ {exc}")
-        raise SystemExit(1) from exc
+        print(f"❌ {safe_error(exc)}")
+        raise SystemExit(1) from None
     finally:
         client.close()
 
@@ -104,11 +92,11 @@ def summarize_remote_path(path: str, *, use_checkpoint: bool = False, resume: bo
     try:
         return client.summarize_path(path, use_checkpoint=use_checkpoint, resume=resume)
     except requests.exceptions.RequestException as exc:
-        print(f"❌ 网络错误：{exc}")
-        raise SystemExit(1) from exc
+        print(f"❌ 网络错误：{safe_error(exc)}")
+        raise SystemExit(1) from None
     except RuntimeError as exc:
-        print(f"❌ {exc}")
-        raise SystemExit(1) from exc
+        print(f"❌ {safe_error(exc)}")
+        raise SystemExit(1) from None
     finally:
         client.close()
 
@@ -249,10 +237,10 @@ def cmd_whoami(args: argparse.Namespace) -> int:
     try:
         info = client.get_user_info()
     except requests.exceptions.RequestException as exc:
-        print(f"❌ 网络错误：{exc}")
+        print(f"❌ 网络错误：{safe_error(exc)}")
         return 1
     except RuntimeError as exc:
-        print(f"❌ {exc}")
+        print(f"❌ {safe_error(exc)}")
         return 1
     finally:
         client.close()
@@ -332,7 +320,7 @@ def cmd_du(args: argparse.Namespace) -> int:
                 try:
                     summaries.append(future.result())
                 except Exception as exc:  # noqa: BLE001
-                    summaries.append({"path": path, "error": str(exc)})
+                    summaries.append({"path": path, "error": safe_error(exc)})
 
     for index, summary in enumerate(summaries):
         if index:
@@ -385,10 +373,10 @@ def cmd_stats(args: argparse.Namespace) -> int:
             largest.append(record)
             newest.append(record)
     except requests.exceptions.RequestException as exc:
-        print(f"❌ 网络错误：{exc}")
+        print(f"❌ 网络错误：{safe_error(exc)}")
         return 1
     except RuntimeError as exc:
-        print(f"❌ {exc}")
+        print(f"❌ {safe_error(exc)}")
         return 1
     finally:
         client.close()
@@ -424,10 +412,10 @@ def cmd_search(args: argparse.Namespace) -> int:
     try:
         payload = client.search(args.keyword, args.path, recursion=args.recursive, page=args.page, num=args.limit)
     except requests.exceptions.RequestException as exc:
-        print(f"❌ 网络错误：{exc}")
+        print(f"❌ 网络错误：{safe_error(exc)}")
         return 1
     except RuntimeError as exc:
-        print(f"❌ {exc}")
+        print(f"❌ {safe_error(exc)}")
         return 1
     finally:
         client.close()
@@ -475,10 +463,10 @@ def cmd_metas(args: argparse.Namespace) -> int:
             return 1
         metas = client.filemetas(fsids, dlink=args.dlink, extra=True)
     except requests.exceptions.RequestException as exc:
-        print(f"❌ 网络错误：{exc}")
+        print(f"❌ 网络错误：{safe_error(exc)}")
         return 1
     except RuntimeError as exc:
-        print(f"❌ {exc}")
+        print(f"❌ {safe_error(exc)}")
         return 1
     finally:
         client.close()
@@ -513,17 +501,16 @@ def cmd_delete(args: argparse.Namespace) -> int:
             return 1
     client = BaiduNetdiskClient(__file__)
     try:
-        result = client.delete([path])
+        client.delete([path])
     except requests.exceptions.RequestException as exc:
-        print(f"❌ 网络错误：{exc}")
+        print(f"❌ 网络错误：{safe_error(exc)}")
         return 1
     except RuntimeError as exc:
-        print(f"❌ 删除失败：{exc}")
+        print(f"❌ 删除失败：{safe_error(exc)}")
         return 1
     finally:
         client.close()
     print(f"✅ 删除成功：{path}")
-    print(json.dumps(result, ensure_ascii=False))
     return 0
 
 
@@ -534,6 +521,17 @@ def calc_file_md5(filepath: str | Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             md5.update(chunk)
     return md5.hexdigest()
+
+
+def _download_target(directory: Path, relative: str) -> Path:
+    base = directory.resolve()
+    if (not relative or "\\" in relative or ":" in relative
+            or any(name in ("", ".", "..") for name in relative.split("/"))):
+        raise ValueError("远端文件名无法安全映射到本地")
+    target = base / relative
+    if not target.parent.resolve().is_relative_to(base):
+        raise ValueError("目标超出下载目录")
+    return target
 
 
 def cmd_download(args: argparse.Namespace) -> int:
@@ -549,23 +547,22 @@ def cmd_download(args: argparse.Namespace) -> int:
         if entry.get("type") == "dir":
             print(f"❌ 不能下载目录，请使用 batch-download: {path}")
             return 1
-        raw = entry.get("raw") or entry
-        filename = raw.get("server_filename") or raw.get("name") or Path(path).name
+        filename = normalize_remote_path(path).rsplit("/", 1)[-1]
         if output_path is None:
-            local_path = Path.cwd() / filename
+            local_path = _download_target(Path.cwd(), filename)
         else:
             local_path = Path(output_path).expanduser()
             if local_path.is_dir():
-                local_path = local_path / filename
+                local_path = _download_target(local_path, filename)
         print(f"📥 下载：{filename} ({format_size(int(entry.get('size', 0)))})")
-        client.download_file(path, local_path, resume=not args.no_resume)
+        client.download_file(path, local_path, resume=False)
         print(f"✅ 下载完成：{local_path}")
         return 0
     except requests.exceptions.RequestException as exc:
-        print(f"❌ 网络错误：{exc}")
+        print(f"❌ 网络错误：{safe_error(exc)}")
         return 1
     except (RuntimeError, OSError) as exc:
-        print(f"❌ 下载失败：{exc}")
+        print(f"❌ 下载失败：{safe_error(exc)}")
         return 1
     finally:
         client.close()
@@ -581,8 +578,9 @@ def cmd_upload(args: argparse.Namespace) -> int:
         print(f"❌ 只能上传文件，不能是目录：{local_path}")
         return 1
     remote_path = args.remote_path
-    if remote_path is None:
-        remote_path = "/" + local_path.name
+    if not remote_path or not remote_path.strip():
+        print("❌ 上传需要明确指定网盘目标路径")
+        return 1
     elif remote_path.endswith("/"):
         remote_path = remote_path + local_path.name
     print(f"📤 上传：{local_path.name}")
@@ -590,15 +588,14 @@ def cmd_upload(args: argparse.Namespace) -> int:
     print(f"   目标：{remote_path}")
     client = BaiduNetdiskClient(__file__)
     try:
-        result = client.upload_file(local_path, remote_path)
+        client.upload_file(local_path, remote_path)
         print(f"✅ 上传成功：{remote_path}")
-        print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     except requests.exceptions.RequestException as exc:
-        print(f"❌ 网络错误：{exc}")
+        print(f"❌ 网络错误：{safe_error(exc)}")
         return 1
     except RuntimeError as exc:
-        print(f"❌ 上传失败：{exc}")
+        print(f"❌ 上传失败：{safe_error(exc)}")
         return 1
     finally:
         client.close()
@@ -613,41 +610,38 @@ def cmd_batch_download(args: argparse.Namespace) -> int:
     try:
         files = [item for item in client.iter_listall(remote_path, recursion=True) if int(item.get("isdir", 0)) == 0]
         print(f"✅ 找到 {len(files)} 个文件，总大小：{format_size(sum(int(f.get('size', 0)) for f in files))}")
-        downloaded = failed = skipped = 0
+        downloaded = failed = 0
         for index, item in enumerate(files, start=1):
             rel_path = remote_relative_path(remote_path, item["path"])
-            local_path = local_dir / rel_path
-            local_path.parent.mkdir(parents=True, exist_ok=True)
-            if local_path.exists() and local_path.stat().st_size >= int(item.get("size", 0)):
-                print(f"[{index}/{len(files)}] ⏭️  跳过：{rel_path}")
-                skipped += 1
-                continue
             print(f"[{index}/{len(files)}] 📥 下载：{rel_path} ({format_size(int(item.get('size', 0)))})")
             try:
-                client.download_file(item["path"], local_path, resume=True)
+                if not normalize_remote_path(item["path"]).startswith(remote_path.rstrip("/") + "/"):
+                    raise ValueError("文件超出远端目录")
+                local_path = _download_target(local_dir, rel_path)
+                client.download_file(item["path"], local_path, resume=False)
                 downloaded += 1
             except Exception as exc:  # noqa: BLE001
-                print(f"      ❌ 失败：{exc}")
+                print(f"      ❌ 失败：{safe_error(exc)}")
                 failed += 1
         print("=" * 60)
         print("批量下载完成！")
         print(f"  成功：{downloaded} 个")
-        print(f"  跳过：{skipped} 个")
         print(f"  失败：{failed} 个")
         print(f"  保存位置：{local_dir}")
         return 0 if failed == 0 else 1
     except requests.exceptions.RequestException as exc:
-        print(f"❌ 网络错误：{exc}")
+        print(f"❌ 网络错误：{safe_error(exc)}")
         return 1
     except RuntimeError as exc:
-        print(f"❌ {exc}")
+        print(f"❌ {safe_error(exc)}")
         return 1
     finally:
         client.close()
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="增强版百度网盘命令行工具")
+    parser = argparse.ArgumentParser(description="增强版百度网盘命令行工具",
+        epilog="Agent 入口为 agent --help，离线能力发现用 agent capabilities。")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     subparsers.add_parser("info", help="显示账户容量信息").set_defaults(func=cmd_info)
@@ -698,12 +692,12 @@ def build_parser() -> argparse.ArgumentParser:
     download_parser = subparsers.add_parser("download", help="下载文件")
     download_parser.add_argument("path")
     download_parser.add_argument("output_path", nargs="?")
-    download_parser.add_argument("--no-resume", action="store_true")
+    download_parser.add_argument("--no-resume", action="store_true", help="兼容旧参数。需要续传请用 resume-download")
     download_parser.set_defaults(func=cmd_download)
 
     upload_parser = subparsers.add_parser("upload", help="上传文件")
     upload_parser.add_argument("local_path")
-    upload_parser.add_argument("remote_path", nargs="?")
+    upload_parser.add_argument("remote_path")
     upload_parser.set_defaults(func=cmd_upload)
 
     batch_parser = subparsers.add_parser("batch-download", help="批量下载目录")
@@ -715,9 +709,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    if sys.argv[1:2] and sys.argv[1] in (
+        "receive", "resume-upload", "resume-download", "verify-readback", "forest",
+        "read-text", "server-search", "share-plan", "version", "doctor", "auth-status",
+        "download-verified", "batch-download-verified", "agent",
+    ):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from bdpan_extensions import main as extended_main
+        return extended_main(sys.argv[1:], list_files, get_token)
     parser = build_parser()
     args = parser.parse_args()
-    return args.func(args)
+    try:
+        return args.func(args)
+    except (FileNotFoundError, KeyError, ValueError, OSError, RuntimeError) as exc:
+        print(f"❌ {safe_error(exc)}")
+        return 1
 
 
 if __name__ == "__main__":

@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """百度网盘目录监控脚本。"""
 
 from __future__ import annotations
 
 import argparse
-import json
-import os
 import sys
 import time
 from datetime import datetime
@@ -17,11 +14,20 @@ import requests
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from common.bdpan_runtime import configure_requests_session, configure_runtime, describe_token_search_order, load_access_token, request_timeout
 from merkle_tree import build_dir_node, build_file_node, diff_snapshots
 from snapshot import MonitoredSnapshot, resolve_snapshot_path
 
+from common.bdpan_runtime import (
+    PublicError,
+    api_error,
+    configure_requests_session,
+    configure_runtime,
+    load_access_token,
+    request_timeout,
+    safe_error,
+)
 
 HEADERS = {"User-Agent": "netdisk;P2SP;3.0.20.80"}
 LIST_URL = "https://pan.baidu.com/rest/2.0/xpan/file"
@@ -42,12 +48,9 @@ def normalize_remote_path(path: str) -> str:
 def load_token() -> str:
     try:
         return load_access_token(__file__)
-    except (FileNotFoundError, KeyError) as exc:
-        print(f"❌ {exc}")
-        print("   已检查：")
-        for candidate in describe_token_search_order(__file__):
-            print(f"   - {candidate}")
-        sys.exit(1)
+    except (FileNotFoundError, KeyError):
+        print("❌ 未找到有效授权，可通过 BYPY_TOKEN_FILE 指定授权文件")
+        raise SystemExit(1) from None
 
 
 class BaiduPanClient:
@@ -78,13 +81,15 @@ class BaiduPanClient:
 
                 errno = payload.get("errno", 0)
                 if errno != 0:
-                    raise RuntimeError(f"API 错误: {payload}")
+                    raise api_error("list", payload)
 
                 batch = payload.get("list", [])
                 items.extend(batch)
                 if len(batch) < limit:
                     break
                 start += len(batch)
+        except (requests.RequestException, ValueError) as exc:
+            raise PublicError(f"获取目录失败 ({safe_error(exc)})") from None
         finally:
             session.close()
 
@@ -219,7 +224,7 @@ def command_tree(args: argparse.Namespace) -> int:
     try:
         rendered = monitored.render_tree(branch=args.branch, max_depth=args.depth)
     except KeyError as exc:
-        print(f"❌ {exc}")
+        print(f"❌ {safe_error(exc)}")
         return 1
 
     print(rendered)
@@ -244,7 +249,7 @@ def command_compare(args: argparse.Namespace) -> int:
             limit=args.limit,
         )
     except KeyError as exc:
-        print(f"❌ {exc}")
+        print(f"❌ {safe_error(exc)}")
         return 1
 
     print(rendered)
@@ -348,10 +353,10 @@ def main() -> int:
         if args.command == "compare":
             return command_compare(args)
     except requests.exceptions.RequestException as exc:
-        print(f"❌ 网络错误：{exc}")
+        print(f"❌ 网络错误：{safe_error(exc)}")
         return 1
     except RuntimeError as exc:
-        print(f"❌ {exc}")
+        print(f"❌ {safe_error(exc)}")
         return 1
 
     parser.print_help()
